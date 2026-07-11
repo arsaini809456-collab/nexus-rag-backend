@@ -2,4 +2,6 @@ fastapi
 pinecone
 google-genai
 pydantic
+python-dotenv
+
 
