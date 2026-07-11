@@ -1,150 +1,126 @@
 import os
-from typing import List, Optional
+import traceback
 
 from dotenv import load_dotenv
 
 load_dotenv()
 
-
 from fastapi import FastAPI
-
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-
-# Google GenAI SDK
-from google.genai import Client as GenAIClient
-
-# Pinecone
 from pinecone import Pinecone
+from groq import Groq
 
 app = FastAPI(title="Study RAG API")
-
-PINECONE_API_KEY = os.environ.get("PINECONE_API_KEY")
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-
-PINECONE_INDEX_NAME = "study-rag"
-EMBEDDING_MODEL = "multilingual-e5-large"
-GENERATION_MODEL = "gemini-1.5-flash"
-
-_TOP_K = 4
 
 
 class AskRequest(BaseModel):
     question: str
 
 
-class AskResponse(BaseModel):
-    answer: str
-    matches: List[str]
-
-
-def _require_env(name: str, value: Optional[str]) -> str:
-    if not value:
-        raise RuntimeError(
-            f"Missing required environment variable: {name}. "
-            "Set it in Vercel Environment Variables."
-        )
-    return value
-
-
-def get_pinecone_index():
-    api_key = _require_env("PINECONE_API_KEY", PINECONE_API_KEY)
-    pc = Pinecone(api_key=api_key)
-    index = pc.Index(PINECONE_INDEX_NAME)
-    return index
-
-
-def get_genai_client():
-    api_key = _require_env("GEMINI_API_KEY", GEMINI_API_KEY)
-    return GenAIClient(api_key=api_key)
-
-
-def create_embedding(client: GenAIClient, text: str) -> List[float]:
-    # google-genai embedding call
-    # Using the SDK's expected request/response format.
-    emb = client.models.embed(
-        model=EMBEDDING_MODEL,
-        content=text,
-    )
-    # emb.values is typically a list of floats for the embedding vector.
-    return emb.values
-
-
-def extract_context(matches: List[dict]) -> List[str]:
-    contexts: List[str] = []
-    for m in matches:
-        meta = m.get("metadata") or {}
-        # Try common metadata fields. Adjust if your pipeline stores differently.
-        for key in ("text", "chunk", "content", "document", "source_text"):
-            if key in meta and isinstance(meta[key], str):
-                contexts.append(meta[key])
-                break
-        else:
-            # Fallback: if no known metadata field exists, try stringifying metadata.
-            if meta:
-                contexts.append(str(meta))
-    return contexts
-
-
 @app.get("/")
-def status():
-    return {
-        "status": "ok",
-        "message": "Study RAG API is running. Use POST /ask with {\"question\": \"...\"}.",
-        "pinecone_index": PINECONE_INDEX_NAME,
-        "embedding_model": EMBEDDING_MODEL,
-        "generation_model": GENERATION_MODEL,
-    }
+def root():
+    return {"status": "API is running"}
 
 
-@app.post("/ask", response_model=AskResponse)
+@app.post("/ask")
 def ask(req: AskRequest):
-    question = req.question.strip()
-    if not question:
-        raise RuntimeError("Question must be a non-empty string.")
+    try:
+        user_question = req.question.strip()
+        if not user_question:
+            raise ValueError("question must be a non-empty string")
 
-    genai = get_genai_client()
-    pinecone_index = get_pinecone_index()
+        PINECONE_API_KEY = os.environ.get("PINECONE_API_KEY")
+        if not PINECONE_API_KEY:
+            raise RuntimeError("Missing required environment variable: PINECONE_API_KEY")
 
-    # 1) Create embedding
-    vector = create_embedding(genai, question)
+        pc = Pinecone(api_key=PINECONE_API_KEY)
+        index = pc.Index("study-rag")
 
-    # 2) Query Pinecone
-    # Pinecone python SDK returns matches with metadata.
-    query_response = pinecone_index.query(
-        vector=vector,
-        top_k=_TOP_K,
-        include_metadata=True,
-    )
+        embed_response = pc.inference.embed(
+            model="multilingual-e5-large",
+            inputs=[user_question],
+            parameters={"input_type": "query"},
+        )
+        query_vector = embed_response[0].values
 
-    matches = []
-    # The SDK may return different shapes; handle typical ones.
-    if isinstance(query_response, dict):
-        matches = query_response.get("matches", []) or []
-    else:
-        matches = getattr(query_response, "matches", []) or []
+        query_response = index.query(
+            vector=query_vector,
+            top_k=4,
+            include_metadata=True,
+        )
 
-    contexts = extract_context(matches)
-    # Combine contexts for prompt
-    context_block = "\n\n".join(contexts) if contexts else ""
+        # Extract matches safely
+        if isinstance(query_response, dict):
+            matches = query_response.get("matches", []) or []
+        else:
+            matches = getattr(query_response, "matches", []) or []
 
-    # 3) Generate answer in Hinglish using context
-    prompt = (
-        "You are a helpful study assistant. "
-        "Answer the user's question using ONLY the provided context. "
-        "If the context is insufficient, say that you don't have enough information. "
-        "Respond in Hinglish (Hindi-English mix).\n\n"
-        f"Context:\n{context_block}\n\n"
-        f"Question: {question}\n\n"
-        "Answer (Hinglish):"
-    )
+        contexts = []
+        sources = []
+        seen_sources = set()
 
-    result = genai.models.generate(
-        model=GENERATION_MODEL,
-        prompt=prompt,
-    )
+        for m in matches:
+            meta = {}
+            if isinstance(m, dict):
+                meta = m.get("metadata") or {}
+            else:
+                meta = getattr(m, "metadata", None) or {}
 
-    # result.text is the common field; fall back to string.
-    answer = getattr(result, "text", None) or getattr(result, "output", None) or str(result)
+            # context text from common metadata keys
+            ctx_text = None
+            for k in ("text", "chunk", "content", "document", "source_text"):
+                v = meta.get(k)
+                if isinstance(v, str) and v.strip():
+                    ctx_text = v.strip()
+                    break
 
-    return AskResponse(answer=answer.strip(), matches=contexts)
+            if ctx_text:
+                contexts.append(ctx_text)
+
+            # source from common metadata keys
+            source = None
+            for k in ("source", "source_text", "source_title", "document", "doc", "id", "url"):
+                v = meta.get(k)
+                if isinstance(v, str) and v.strip():
+                    source = v.strip()
+                    break
+
+            if source and source not in seen_sources:
+                seen_sources.add(source)
+                sources.append(source)
+
+        context_block = "\n\n".join(contexts) if contexts else ""
+
+        prompt = (
+            "You are a helpful study assistant. "
+            "Answer the user question using ONLY the provided context. "
+            "Write the answer in Hinglish (Hindi-English mix). "
+            "If the context is insufficient, say you don't have enough information.\n\n"
+            f"Context:\n{context_block}\n\n"
+            f"Question: {user_question}\n\n"
+            "Answer (Hinglish):"
+        )
+
+        GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
+        if not GROQ_API_KEY:
+            raise RuntimeError("Missing required environment variable: GROQ_API_KEY")
+
+        groq_client = Groq(api_key=GROQ_API_KEY)
+        llm_response = groq_client.chat.completions.create(
+            model="llama-3.1-8b-instant",
+            messages=[{"role": "user", "content": prompt}],
+        )
+        answer_text = llm_response.choices[0].message.content
+
+        return {"answer": answer_text, "sources": sources}
+
+    except Exception as e:
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error": str(e),
+                "traceback": traceback.format_exc(),
+            },
+        )
 

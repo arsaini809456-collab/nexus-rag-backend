@@ -1,6 +1,6 @@
 fastapi
 pinecone
-google-genai
+groq
 pydantic
 python-dotenv
 
