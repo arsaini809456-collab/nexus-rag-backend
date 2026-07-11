@@ -12,7 +12,7 @@ from pinecone import Pinecone
 
 app = FastAPI(title="Study RAG API")
 
-PINECONE_API_KEY = os.environ.get("PINECONE_API_KEY")
+PINECONE_API_KEY = os.environ.get("")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
 PINECONE_INDEX_NAME = "study-rag"
